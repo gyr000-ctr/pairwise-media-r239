@@ -277,9 +277,134 @@ pub fn baseline(data: &[u8]) -> Result<Report, Code> {
     })
 }
 
-// ---- 待实现 ----
+// ---- 高速入口：直接按 u64 字扫描，不摊位、不二次归集、零堆分配 ----
+
+/// 以小端序读取第 `idx` 个 u64 字；调用方须保证 `body` 含足够字节。
+#[inline(always)]
+fn load_word(body: &[u8], idx: usize) -> u64 {
+    // SAFETY: 校验阶段已确认 body.len() == (m + 1) * w * 8，且 idx 落在
+    // [0, (m + 1) * w) 内，故 p..p+8 是 body 内有效的 8 字节；
+    // read_unaligned 允许任意对齐。
+    unsafe {
+        let p = body.as_ptr().add(idx << 3);
+        u64::from_le_bytes(core::ptr::read_unaligned(p as *const [u8; 8]))
+    }
+}
+
+/// 一个置位字 `h` 中所有置位编号（0..63）之和：
+/// `j = Σ_p 2^p * bit_p(j)`，按 6 个位平面分别 popcount 后加权归约。
+/// 结果与逐位累加严格相等，且为固定 6 次 popcount、无数据相关分支。
+#[inline(always)]
+fn bit_index_sum(h: u64) -> u64 {
+    let p0 = (h & PLANES[0]).count_ones() as u64;
+    let p1 = (h & PLANES[1]).count_ones() as u64;
+    let p2 = (h & PLANES[2]).count_ones() as u64;
+    let p3 = (h & PLANES[3]).count_ones() as u64;
+    let p4 = (h & PLANES[4]).count_ones() as u64;
+    let p5 = (h & PLANES[5]).count_ones() as u64;
+    p0 + (p1 << 1) + (p2 << 2) + (p3 << 3) + (p4 << 4) + (p5 << 5)
+}
 
 /// 逐项返回基准位图与查询位图的统计量与加权得分；错误码见 Code。
+///
+/// 布局与 `header`/`baseline` 完全一致：32 字节头，随后 `w` 个基准字，
+/// 再随后 `m` 条各 `w` 个字的查询位图；声明主体之后不足 8 字节的尾部残量
+/// 被跳过并计入 `Report::residues`。本函数无状态、不做任何堆分配，
+/// 坏输入返回唯一错误码而不 panic，返回后同一入口可继续调用。
 pub fn scan_batch(data: &[u8]) -> Result<Report, Code> {
-    todo!()
+    // 校验顺序与编号必须与只读参照 header() 逐条一致。
+    if data.len() < 32 {
+        return Err(Code::HeaderTooShort);
+    }
+    let m = u32::from_le_bytes([data[0], data[1], data[2], data[3]]) as usize;
+    let w = u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as usize;
+    let flags = u32::from_le_bytes([data[8], data[9], data[10], data[11]]);
+    let reserved = u32::from_le_bytes([data[12], data[13], data[14], data[15]]);
+    if w == 0 || w > MAX_WORDS {
+        return Err(Code::WordsOutOfRange);
+    }
+    if flags != 0 || reserved != 0 {
+        return Err(Code::FlagsNotZero);
+    }
+    if m == 0 || m > MAX_QUERIES {
+        return Err(Code::BadQueries);
+    }
+    let query_words = match m.checked_mul(w) {
+        Some(n) if n <= MAX_BODY_WORDS => n,
+        _ => return Err(Code::BadQueries),
+    };
+    let bias = f64::from_le_bytes([
+        data[16], data[17], data[18], data[19], data[20], data[21], data[22], data[23],
+    ]);
+    let step = f64::from_le_bytes([
+        data[24], data[25], data[26], data[27], data[28], data[29], data[30], data[31],
+    ]);
+    let body_words = query_words + w; // (m + 1) * w：基准 w 字 + 查询 m*w 字
+    let need = 32 + body_words * 8;
+    if data.len() < need {
+        return Err(Code::LengthMismatch);
+    }
+    let extra = data.len() - need;
+    if extra >= 8 {
+        // 多出整字或更多：主体字节数与声明不符（致命）。
+        return Err(Code::LengthMismatch);
+    }
+    // extra ∈ 0..=7：尾部不足一个字的残量，跳过、不计入任何统计。
+    let residues = extra as u64;
+
+    let body = &data[32..need];
+
+    // 基准置位数：每个基准字一次 popcount。
+    let mut base_bits = 0u64;
+    for k in 0..w {
+        base_bits += load_word(body, k).count_ones() as u64;
+    }
+
+    let mut total_bits = 0u64;
+    let mut total_hits = 0u64;
+    let mut covered = 0u64;
+    let mut digest = 0u32;
+    let mut pos_sum = 0u64; // 全部命中位的全局编号之和（整数精确）
+
+    for i in 0..m {
+        let q_start = (i + 1) * w; // 第 i 条查询在主体字序列中的起点
+        let mut fully_covered = true;
+        for k in 0..w {
+            let q = load_word(body, q_start + k);
+            let b = load_word(body, k);
+
+            total_bits += q.count_ones() as u64;
+            digest ^= mix(q);
+
+            // 命中 = 查询置位且基准同位置位；覆盖判定 = 查询不存在基准外的置位。
+            let hit = q & b;
+            let hits = hit.count_ones() as u64;
+            total_hits += hits;
+            if (q & !b) != 0 {
+                fully_covered = false;
+            }
+
+            // 全局位编号 pos = k*64 + j，故命中位置和 = k*64*hits + Σj。
+            pos_sum += (k as u64) * 64 * hits + bit_index_sum(hit);
+        }
+        if fully_covered {
+            covered += 1;
+        }
+    }
+
+    // 与朴素整数参照相同的结合形式：先分别乘权重再相加，
+    // 避免“偏置 2^52 + 单位步长”逐项累加时小步长被大偏置吞没。
+    let score = bias * (total_hits as f64) + step * (pos_sum as f64);
+
+    Ok(Report {
+        queries: m as u64,
+        words: w as u64,
+        base_bits,
+        total_bits,
+        total_hits,
+        covered,
+        digest,
+        residues,
+        score,
+    })
 }
